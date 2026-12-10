@@ -3,15 +3,14 @@ import os
 import re
 from contextlib import contextmanager
 from difflib import unified_diff
-from fcntl import LOCK_EX, flock
 from hashlib import sha256
 from pathlib import Path
 from stat import S_IMODE
 
 from .documents import document_kind, read_kind_rules
 from .embedding import E5Embedder
-from .intake import SECRET, TOKEN, prepare_decision, review_path, store
-from .publication import _write_atomic, publish_index
+from .intake import SECRET, TOKEN, _contains_symlink, prepare_decision, review_path, store
+from .publication import _exclusive_lock, _write_atomic, publish_index
 
 
 def _load(folder: Path, name: str) -> dict | None:
@@ -70,7 +69,7 @@ def _digest(draft: dict) -> str:
 
 def _target(root: Path, draft: dict) -> Path:
     path = root / "knowledge" / draft["target"]
-    if (path.resolve() != path or not path.is_relative_to(root / "knowledge")
+    if (_contains_symlink(path) or not path.is_relative_to(root / "knowledge")
             or any(part.startswith(".") for part in draft["target"].split("/"))):
         raise ValueError("invalid knowledge target")
     return path
@@ -110,9 +109,13 @@ def show(root: Path, review_id: str) -> dict:
 
 @contextmanager
 def _locked(folder: Path):
-    with os.fdopen(os.open(folder / "review.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as handle:
-        flock(handle, LOCK_EX)
-        yield
+    path = folder / "review.lock"
+    if path.is_symlink():
+        raise ValueError("review lock must not be a symbolic link")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags, 0o600), "r+b") as handle:
+        with _exclusive_lock(handle):
+            yield
 
 
 def reject(root: Path, review_id: str) -> dict:

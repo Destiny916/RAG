@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from datetime import date
 from pathlib import Path
@@ -23,13 +24,72 @@ SECRET = re.compile(
 )
 
 
+def _contains_symlink(path: Path) -> bool:
+    return any(part.is_symlink() for part in (path, *path.parents))
+
+
+def _secure_review_directory(path: Path) -> None:
+    if os.name == "nt":
+        import win32api
+        import win32con
+        import win32file
+        import win32security
+
+        token = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), win32con.TOKEN_QUERY,
+        )
+        try:
+            user_sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        finally:
+            win32api.CloseHandle(token)
+
+        system_sid = win32security.ConvertStringSidToSid("S-1-5-18")
+        inheritance = win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+        expected = {
+            win32security.ConvertSidToStringSid(user_sid),
+            win32security.ConvertSidToStringSid(system_sid),
+        }
+        access = win32security.ACL()
+        for sid in (user_sid, system_sid):
+            access.AddAccessAllowedAceEx(
+                win32security.ACL_REVISION_DS, inheritance,
+                win32file.FILE_ALL_ACCESS, sid,
+            )
+        win32security.SetNamedSecurityInfo(
+            str(path), win32security.SE_FILE_OBJECT,
+            (win32security.DACL_SECURITY_INFORMATION
+             | win32security.PROTECTED_DACL_SECURITY_INFORMATION),
+            None, None, access, None,
+        )
+        descriptor = win32security.GetNamedSecurityInfo(
+            str(path), win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION,
+        )
+        actual_acl = descriptor.GetSecurityDescriptorDacl()
+        actual = set()
+        for index in range(actual_acl.GetAceCount()):
+            header, mask, sid = actual_acl.GetAce(index)
+            if (header[0] != win32security.ACCESS_ALLOWED_ACE_TYPE
+                    or header[1] != inheritance or mask != win32file.FILE_ALL_ACCESS):
+                raise ValueError("the review directory must be local and private")
+            actual.add(win32security.ConvertSidToStringSid(sid))
+        if actual != expected:
+            raise ValueError("the review directory must be local and private")
+        return
+
+    path.chmod(0o700)
+    if path.stat().st_mode & 0o077:
+        raise ValueError("the review directory must be local and private")
+
+
 def review_path(token: str, root: Path | None = None) -> Path:
     if not TOKEN.fullmatch(token):
         raise ValueError("invalid review ID")
     state = (ROOT if root is None else root) / ".rag" / "turn-reviews"
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if state.resolve() != state or state.stat().st_mode & 0o077:
+    if _contains_symlink(state):
         raise ValueError("the review directory must be local and private")
+    _secure_review_directory(state)
     return state / token
 
 
@@ -58,7 +118,9 @@ def request_review(event: dict) -> dict | None:
         review_path(token).mkdir(mode=0o700)
     except FileExistsError:
         return None
-    command = shlex.join(["python3", str(ROOT / "scripts" / "rag_stop.py"), "record", token])
+    record_command = [str(Path(sys.executable)), str(ROOT / "scripts" / "rag_stop.py"), "record", token]
+    command = (subprocess.list2cmdline(record_command) if os.name == "nt"
+               else shlex.join(record_command))
     return {
         "decision": "block",
         "reason": (
@@ -107,7 +169,7 @@ def validate_decision(data: dict, root: Path | None = None) -> None:
         raise ValueError("target must be a relative knowledge document path")
     knowledge = root / "knowledge"
     target = knowledge / rel
-    if not knowledge.is_dir() or target.resolve() != target:
+    if not knowledge.is_dir() or _contains_symlink(target):
         raise ValueError("knowledge target cannot traverse a symbolic link")
     if action == "update" and not target.is_file():
         raise ValueError("the update target does not exist")
@@ -144,7 +206,7 @@ def store(path: Path, data: dict) -> None:
 def record(token: str, data: dict, root: Path | None = None) -> None:
     root = ROOT if root is None else root
     path = review_path(token, root)
-    if not path.is_dir() or path.resolve() != path:
+    if not path.is_dir() or _contains_symlink(path):
         raise ValueError("review was not requested by the hook")
     store(path / "decision.json", prepare_decision(data, root))
 
@@ -156,7 +218,7 @@ def submit(data: dict, root: Path) -> str:
     token = hashlib.sha256(json.dumps(draft, sort_keys=True).encode()).hexdigest()
     folder = review_path(token, root)
     folder.mkdir(mode=0o700, exist_ok=True)
-    if folder.resolve() != folder:
+    if _contains_symlink(folder):
         raise ValueError("invalid review folder")
     try:
         store(folder / "decision.json", draft)
@@ -170,6 +232,7 @@ def submit(data: dict, root: Path) -> str:
 def main() -> int:
     args = sys.argv[1:]
     try:
+        sys.stdin.reconfigure(encoding="utf-8")
         if args:
             if len(args) != 2 or args[0] != "record":
                 raise ValueError("usage: rag_stop.py record REVIEW_ID")
@@ -180,8 +243,11 @@ def main() -> int:
             result = request_review(event) if isinstance(event, dict) else None
             if result:
                 print(json.dumps(result))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError) as exc:
         if args:
-            print("RAG intake decision could not be recorded. Check the schema and review ID.", file=sys.stderr)
+            print(
+                f"RAG intake decision could not be recorded ({type(exc).__name__}). "
+                "Check the schema and review ID.", file=sys.stderr,
+            )
             return 1
     return 0

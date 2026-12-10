@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from datetime import date
 
 import pytest
@@ -65,7 +66,38 @@ def test_review_draft_is_private_and_does_not_change_knowledge(event):
     hook.record(token, draft)
     stored = hook.review_path(token) / "decision.json"
     assert json.loads(stored.read_text()) == draft
-    assert stored.stat().st_mode & 0o077 == 0
+    if os.name == "nt":
+        import win32api
+        import win32con
+        import win32file
+        import win32security
+
+        process_token = win32security.OpenProcessToken(
+            win32api.GetCurrentProcess(), win32con.TOKEN_QUERY,
+        )
+        try:
+            user_sid = win32security.GetTokenInformation(
+                process_token, win32security.TokenUser,
+            )[0]
+        finally:
+            win32api.CloseHandle(process_token)
+        expected = {
+            win32security.ConvertSidToStringSid(user_sid),
+            "S-1-5-18",
+        }
+        descriptor = win32security.GetNamedSecurityInfo(
+            str(stored.parent.parent), win32security.SE_FILE_OBJECT,
+            win32security.DACL_SECURITY_INFORMATION,
+        )
+        acl = descriptor.GetSecurityDescriptorDacl()
+        actual = {
+            win32security.ConvertSidToStringSid(acl.GetAce(index)[2])
+            for index in range(acl.GetAceCount())
+        }
+        assert actual == expected
+        assert acl.GetAceCount() == 2
+    else:
+        assert stored.parent.parent.stat().st_mode & 0o077 == 0
     assert not (hook.ROOT / "knowledge" / target).exists()
     with pytest.raises(FileExistsError):
         hook.record(token, {"action": "skip", "reason": "duplicate"})

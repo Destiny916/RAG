@@ -1,4 +1,6 @@
 .venv/
+.venv-rag/
+.venv-isaaclab/
 .rag/
 /knowledge/
 __pycache__/

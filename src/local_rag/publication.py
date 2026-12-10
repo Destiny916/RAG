@@ -1,8 +1,7 @@
 import json
 import os
 from collections import Counter
-from contextlib import nullcontext
-from fcntl import LOCK_EX, flock
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import NamedTemporaryFile
@@ -14,6 +13,31 @@ from .index import build_index, source_manifest
 START = "<!-- rag:published-sources:start -->"
 END = "<!-- rag:published-sources:end -->"
 MAX_LISTED = 16
+
+
+@contextmanager
+def _exclusive_lock(handle):
+    # Windows locks a byte range while POSIX locks the open file description.
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+
+    from fcntl import LOCK_EX, flock
+
+    flock(handle, LOCK_EX)
+    yield
 
 
 def _write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
@@ -89,27 +113,28 @@ def publish_index(root: Path, index: Path, embedder: Embedder, agents: Path, *, 
     index.parent.mkdir(parents=True, exist_ok=True)
     state = index.with_name(index.name + ".announced.json")
     lock = index.with_name(index.name + ".announce.lock")
-    with os.fdopen(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as handle:
-        flock(handle, LOCK_EX)
-        if state.exists():
-            previous = json.loads(state.read_text(encoding="utf-8"))
-            if not isinstance(previous, dict) or any(
-                not isinstance(meta, list) or len(meta) != 2
-                or meta[0] not in DOCUMENT_KINDS or not isinstance(meta[1], str)
-                for meta in previous.values()
-            ):
-                raise ValueError("invalid RAG announcement baseline")
-        else:
-            previous = source_manifest(index) if index.exists() else {}
-            # Keep an independent baseline so a failed announcement can be retried.
-            _write_atomic(state, json.dumps(previous))
-        with apply_change() if apply_change else nullcontext():
-            result = build_index(root, index, embedder)
-        current = source_manifest(index)
-        existing = _read_agents(agents)
-        updated, counts = _announcement(previous, current, existing)
-        if updated != existing:
-            _write_atomic(agents, updated, S_IMODE(agents.stat().st_mode))
-        if current != previous:
-            _write_atomic(state, json.dumps(current))
-        return {**result, "announcement": counts}
+    lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(lock, lock_flags, 0o600), "r+b") as handle:
+        with _exclusive_lock(handle):
+            if state.exists():
+                previous = json.loads(state.read_text(encoding="utf-8"))
+                if not isinstance(previous, dict) or any(
+                    not isinstance(meta, list) or len(meta) != 2
+                    or meta[0] not in DOCUMENT_KINDS or not isinstance(meta[1], str)
+                    for meta in previous.values()
+                ):
+                    raise ValueError("invalid RAG announcement baseline")
+            else:
+                previous = source_manifest(index) if index.exists() else {}
+                # Keep an independent baseline so a failed announcement can be retried.
+                _write_atomic(state, json.dumps(previous))
+            with apply_change() if apply_change else nullcontext():
+                result = build_index(root, index, embedder)
+            current = source_manifest(index)
+            existing = _read_agents(agents)
+            updated, counts = _announcement(previous, current, existing)
+            if updated != existing:
+                _write_atomic(agents, updated, S_IMODE(agents.stat().st_mode))
+            if current != previous:
+                _write_atomic(state, json.dumps(current))
+            return {**result, "announcement": counts}

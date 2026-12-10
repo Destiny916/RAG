@@ -31,7 +31,7 @@ def create_server(index: Path, knowledge: Path) -> FastMCP:
         top_k: Annotated[int, Field(ge=1, le=10)] = 5,
     ) -> dict:
         """查本机项目资料。scope 按项目、子目录或文件限定，例如 openpi05、embodichain、
-        unifolm-wla、vla-jepa、vla-jepa-training.md。服务器清单用 服务器.md 和 kind=site。
+        unifolm-wla、vla-jepa、llm_vla、rag_private、vla-jepa-training.md。服务器清单用 服务器.md 和 kind=site。
         默认 guide，仅明确查版本快照或历史现场时选 version/site。
         查询实时状态时传 intent=live，返回 live_required，仍需查现场。
         用短问题或完整技术标识符检索，按 source 和行号核对原文。
