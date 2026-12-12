@@ -145,7 +145,7 @@ def test_publication_updates_agent_inventory_after_success(tmp_path, sample_docs
     assert publication.publish_index(sample_docs, index, embedder, agents)["announcement"] == {
         "added": 0, "updated": 0, "removed": 0,
     }
-    original_report = agents.read_text()
+    original_report = agents.read_text(encoding="utf-8")
 
     new_dir = sample_docs / "new-project"
     new_dir.mkdir()
@@ -156,20 +156,20 @@ def test_publication_updates_agent_inventory_after_success(tmp_path, sample_docs
     invalid.write_bytes(b"\xff")
     with pytest.raises(ValueError, match="must be UTF-8"):
         publication.publish_index(sample_docs, index, embedder, agents)
-    assert agents.read_text() == original_report
+    assert agents.read_text(encoding="utf-8") == original_report
     assert index_status(index)["documents"] == 6
 
     invalid.unlink()
     assert publication.publish_index(sample_docs, index, embedder, agents)["announcement"] == {
         "added": 1, "updated": 1, "removed": 1,
     }
-    report = agents.read_text()
+    report = agents.read_text(encoding="utf-8")
     assert report.startswith(original)
     for name in ("`new-project`", "`new-project/guide.md`", "`target.md`", "`e.txt`"):
         assert name in report
     assert "Document body stays" not in report
     publication.publish_index(sample_docs, index, embedder, agents)
-    assert agents.read_text() == report
+    assert agents.read_text(encoding="utf-8") == report
 
 
 def test_publication_retries_notification_after_index_was_updated(tmp_path, sample_docs, monkeypatch):
@@ -191,9 +191,9 @@ def test_publication_retries_notification_after_index_was_updated(tmp_path, samp
         with pytest.raises(OSError, match="announcement cannot be written"):
             publication.publish_index(sample_docs, index, embedder, agents)
     assert index_status(index)["documents"] == 7
-    assert agents.read_text() == "# User rules\n"
+    assert agents.read_text(encoding="utf-8") == "# User rules\n"
     assert publication.publish_index(sample_docs, index, embedder, agents)["announcement"]["added"] == 1
-    assert "`new.md`" in agents.read_text()
+    assert "`new.md`" in agents.read_text(encoding="utf-8")
 
 
 def test_review_approves_exact_diff_and_recovers_after_build_failure(tmp_path, monkeypatch):
@@ -224,12 +224,12 @@ def test_review_approves_exact_diff_and_recovers_after_build_failure(tmp_path, m
         with pytest.raises(RuntimeError, match="build failed"):
             reviews.approve(root, token, preview["digest"], agents, StubEmbedder())
     assert not (knowledge / "alpha").exists()
-    assert "alpha" not in agents.read_text()
+    assert "alpha" not in agents.read_text(encoding="utf-8")
     assert reviews.show(root, token)["state"] == "publish_pending"
     result = reviews.approve(root, token, preview["digest"], agents, StubEmbedder())
     assert result["state"] == "published"
     assert (knowledge / draft["target"]).read_text() == draft["content"]
-    assert "`alpha/guide.md`" in agents.read_text()
+    assert "`alpha/guide.md`" in agents.read_text(encoding="utf-8")
     assert index_status(root / ".rag" / "project.sqlite")["documents"] == 1
 
     changed_draft = {**draft, "action": "update", "content": "# Different\n"}
@@ -278,7 +278,7 @@ def test_rebuild_reuses_vectors_and_refreshes_citations(tmp_path, sample_docs):
     index = tmp_path / "index.sqlite"
     build_index(sample_docs, index, embedder)
     original_file = sample_docs / "target.md"
-    original_file.write_text("\n\n" + original_file.read_text(), encoding="utf-8")
+    original_file.write_text("\n\n" + original_file.read_text(encoding="utf-8"), encoding="utf-8")
     (sample_docs / "a.txt").write_text("新增一条核对记录。", encoding="utf-8")
     build_index(sample_docs, index, embedder)
     assert embedder.passage_batches[-1] == ("新增一条核对记录。",)
